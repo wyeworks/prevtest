@@ -3,7 +3,7 @@
 use crate::{
     config, execution, identity,
     invocation::Invocation,
-    reporting::{self, Outcome},
+    reporting::{self, CacheStatus},
     storage::Cache,
 };
 use anyhow::{Context, Result};
@@ -26,7 +26,7 @@ pub fn run() -> Result<i32> {
         drop(cache);
 
         execution::replay(&output)?;
-        reporting::write(invocation.report_path.as_deref(), Outcome::Cached)?;
+        reporting::write(&invocation, CacheStatus::Hit)?;
 
         return Ok(0);
     }
@@ -45,12 +45,12 @@ pub fn run() -> Result<i32> {
 
     drop(cache);
 
-    let outcome = if invocation.force {
-        Outcome::Forced
+    let cache_status = if invocation.force {
+        CacheStatus::Bypass
     } else {
-        Outcome::CacheMiss
+        CacheStatus::Miss
     };
-    reporting::write(invocation.report_path.as_deref(), outcome)?;
+    reporting::write(&invocation, cache_status)?;
 
     Ok(executed.exit_code())
 }

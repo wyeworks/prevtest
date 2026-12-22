@@ -24,6 +24,10 @@ struct Args {
     #[arg(long, env = "PREVTEST_STATE_DIR", default_value = DEFAULT_STATE_DIR)]
     state_dir: OsString,
 
+    /// Append one cache decision per test attempt to a JSONL file.
+    #[arg(long, env = "PREVTEST_REPORT_FILE")]
+    report_file: Option<PathBuf>,
+
     /// Test executable followed by its arguments.
     #[arg(required = true, num_args = 1.., trailing_var_arg = true)]
     command: Vec<OsString>,
@@ -76,6 +80,13 @@ impl fmt::Display for TestId {
     }
 }
 
+pub struct ReportFile {
+    pub path: PathBuf,
+    pub run_id: String,
+    pub attempt: u32,
+    pub stress_index: Option<u32>,
+}
+
 pub struct Invocation {
     pub executable: OsString,
     pub args: Vec<OsString>,
@@ -86,7 +97,8 @@ pub struct Invocation {
     pub cache_dir: PathBuf,
     pub state_dir: PathBuf,
     pub force: bool,
-    pub report_path: Option<PathBuf>,
+    pub wrapper_report_path: Option<PathBuf>,
+    pub report_file: Option<ReportFile>,
 }
 
 impl Invocation {
@@ -105,11 +117,31 @@ impl Invocation {
             .canonicalize()
             .context("resolving workspace root")?;
 
-        // Relative directories resolve from the workspace root.
+        // Relative paths resolve from the workspace root.
         let cache_dir = workspace.join(args.cache_dir);
         let state_dir = workspace.join(args.state_dir);
-        let mut command = args.command.into_iter();
 
+        let attempt = env::var("NEXTEST_ATTEMPT").unwrap_or_else(|_| "1".into());
+        let stress = env::var("NEXTEST_STRESS_CURRENT")
+            .ok()
+            .filter(|s| s != "none");
+        let force = args.force || attempt != "1" || stress.is_some();
+
+        let report_file = if let Some(path) = args.report_file {
+            Some(ReportFile {
+                path: workspace.join(path),
+                run_id: env::var("NEXTEST_RUN_ID").context("NEXTEST_RUN_ID is missing")?,
+                attempt: attempt.parse().context("invalid NEXTEST_ATTEMPT")?,
+                stress_index: stress
+                    .map(|value| value.parse())
+                    .transpose()
+                    .context("invalid NEXTEST_STRESS_CURRENT")?,
+            })
+        } else {
+            None
+        };
+
+        let mut command = args.command.into_iter();
         Ok(Self {
             executable: command.next().context("test executable is missing")?,
             args: command.collect(),
@@ -128,10 +160,9 @@ impl Invocation {
             working_dir: env::current_dir()?,
             cache_dir,
             state_dir,
-            force: args.force
-                || env::var("NEXTEST_ATTEMPT").is_ok_and(|value| value != "1")
-                || env::var("NEXTEST_STRESS_CURRENT").is_ok_and(|value| value != "none"),
-            report_path: env::var_os("NEXTEST_RUN_WRAPPER_REPORT").map(PathBuf::from),
+            force,
+            wrapper_report_path: env::var_os("NEXTEST_RUN_WRAPPER_REPORT").map(PathBuf::from),
+            report_file,
         })
     }
 }

@@ -18,7 +18,7 @@ From this crate's directory:
 cargo install --path . --locked
 ```
 
-## Usage
+## Basic usage
 
 Add this to your project's `.config/nextest.toml`:
 
@@ -40,10 +40,41 @@ Then run:
 cargo nextest run
 ```
 
-**Optional:** To see which test results came from the cache and how many hits you got, use [this patched version of nextest](https://github.com/noxware/nextest/tree/wrapper-report) for now.
+## Showing cache status
+
+By default, cache hits and misses look the same in nextest's output.
+
+You have two ways to tell them apart.
+
+### In nextest's output
+
+To see the cache status next to each test, install [this patched version of nextest](https://github.com/noxware/nextest/tree/wrapper-report).
 
 ```sh
 cargo install --git https://github.com/noxware/nextest --branch wrapper-report --locked cargo-nextest
+```
+
+### In a standalone report
+
+With stock nextest, prevtest can write a JSONL (JSON Lines) file with one line per test attempt.
+You can then process and display the results however you like.
+
+For example, this script uses `jq` to show the cache status of each test after nextest finishes.
+
+```bash
+report=$(mktemp) || exit 1
+trap 'rm -f "$report"' EXIT
+
+status=0
+PREVTEST_REPORT_FILE="$report" cargo nextest run || status=$?
+
+jq -sr '
+  (.[] | "[\(.cache_status)] \(.binary_id) \(.test_name)"),
+  "",
+  (group_by(.category) | map("\(length) \(.[0].category)") | join(", "))
+' "$report"
+
+exit "$status"
 ```
 
 ## Declaring test dependencies
@@ -86,6 +117,7 @@ Limitations:
 | `PREVTEST_FORCE` | `--force` | `false` | Run tests even when cached, still updating the cache. |
 | `PREVTEST_CACHE_DIR` | `--cache-dir` | `.prevtest/cache` | Test results. Can be saved and restored in CI. |
 | `PREVTEST_STATE_DIR` | `--state-dir` | `.prevtest/state` | Machine-local state. Do not restore in CI. |
+| `PREVTEST_REPORT_FILE` | `--report-file` | Unset | Append cache decisions to a JSONL file. |
 
 CLI args take precedence over env vars. Relative paths start at the workspace root.
 

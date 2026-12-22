@@ -6,7 +6,7 @@ description = "Test caching solution for nextest"
 publish = false
 
 [features]
-timings = ["dep:tracing", "dep:tracing-subscriber", "dep:serde_json"]
+timings = ["dep:tracing", "dep:tracing-subscriber"]
 
 [dependencies]
 anyhow.workspace = true
@@ -16,7 +16,7 @@ libc = "0.2"
 nextest-filtering = { git = "https://github.com/noxware/nextest", rev = "37072f1e60f52b11c943e863eeacd537bf9094d1" }
 rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 serde.workspace = true
-serde_json = { version = "1", optional = true }
+serde_json = "1"
 toml.workspace = true
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"], optional = true }

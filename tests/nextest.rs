@@ -1,7 +1,12 @@
-use std::{fs, path::Path, process::Command};
+use serde_json::Value;
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    path::Path,
+    process::Command,
+};
 
-#[test]
-fn cache_lifecycle() {
+fn fixture() -> (tempfile::TempDir, Command) {
     let project = tempfile::tempdir().unwrap();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/project");
     fs::create_dir(project.path().join("src")).unwrap();
@@ -18,8 +23,6 @@ fn cache_lifecycle() {
         fs::copy(fixture.join(file), project.path().join(file)).unwrap();
     }
     let config = project.path().join("nextest.toml");
-    let executions = project.path().join("executions");
-    let greeting = project.path().join("greeting.txt");
 
     fs::write(
         &config,
@@ -46,10 +49,20 @@ fn cache_lifecycle() {
         .env("CARGO_TARGET_DIR", project.path().join("target"))
         .env_remove("EXPECTED_GREETING")
         .env_remove("NEXTEST_RUN_WRAPPER_REPORT")
+        .env_remove("PREVTEST_REPORT_FILE")
         .env_remove("PREVTEST_TIMINGS_FILE")
         .env_remove("PREVTEST_CACHE_DIR")
         .env_remove("PREVTEST_STATE_DIR")
         .env_remove("PREVTEST_FORCE");
+
+    (project, cmd)
+}
+
+#[test]
+fn cache_lifecycle() {
+    let (project, mut cmd) = fixture();
+    let executions = project.path().join("executions");
+    let greeting = project.path().join("greeting.txt");
 
     // Cold cache, then both results reused.
     check_run(&mut cmd, &executions, true, 1, 1);
@@ -92,6 +105,74 @@ fn cache_lifecycle() {
     let code = fs::read_to_string(&source).unwrap();
     fs::write(&source, code.replace("\"hello\"", "\"goodbye\"")).unwrap();
     check_run(&mut cmd, &executions, false, 7, 4);
+}
+
+fn read_entries(report: &mut impl BufRead) -> Vec<Value> {
+    report
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect()
+}
+
+#[test]
+fn cache_report_tracks_attempts_across_runs() {
+    let (project, mut cmd) = fixture();
+    let executions = project.path().join("executions");
+    let report_path = project.path().join("report.jsonl");
+
+    // Populate the cache before enabling reporting.
+    check_run(&mut cmd, &executions, true, 1, 1);
+
+    cmd.env("PREVTEST_REPORT_FILE", "report.jsonl");
+    check_run(&mut cmd, &executions, true, 1, 1);
+    let mut report = BufReader::new(fs::File::open(report_path).unwrap());
+    let hits = read_entries(&mut report);
+    assert_eq!(hits.len(), 2);
+    assert!(hits[0]["run_id"].is_string());
+    assert_eq!(hits[0]["run_id"], hits[1]["run_id"]);
+
+    for hit in &hits {
+        assert_eq!(hit["binary_id"], "example-tests::inputs");
+        assert_eq!(hit["cache_status"], "hit");
+        assert_eq!(hit["category"], "cached");
+        assert_eq!(hit["attempt"], 1);
+        assert!(hit.get("stress_index").is_none());
+    }
+
+    // Only reads_greeting fails and gets a retry.
+    cmd.env("EXPECTED_GREETING", "goodbye")
+        .args(["--retries", "1"]);
+    check_run(&mut cmd, &executions, false, 3, 1);
+    let rows = read_entries(&mut report);
+    assert_eq!(rows.len(), 3);
+
+    let mut greeting: Vec<_> = rows
+        .iter()
+        .filter(|entry| entry["test_name"] == "tests::reads_greeting")
+        .collect();
+    greeting.sort_by_key(|entry| entry["attempt"].as_u64().unwrap());
+    assert_eq!(greeting.len(), 2);
+    assert_ne!(greeting[0]["run_id"], hits[0]["run_id"]);
+    assert_eq!(greeting[0]["attempt"], 1);
+    assert_eq!(greeting[0]["cache_status"], "miss");
+    assert_eq!(greeting[0]["label"], "rerun: cache miss");
+    assert_eq!(greeting[1]["cache_status"], "bypass");
+    assert_eq!(greeting[1]["label"], "rerun: forced");
+    assert_eq!(greeting[1]["attempt"], 2);
+
+    cmd.env_remove("EXPECTED_GREETING")
+        .args(["--stress-count", "2"]);
+    check_run(&mut cmd, &executions, true, 5, 3);
+    let rows = read_entries(&mut report);
+    assert_eq!(rows.len(), 4);
+
+    for index in [0, 1] {
+        let count = rows
+            .iter()
+            .filter(|entry| entry["stress_index"] == index && entry["cache_status"] == "bypass")
+            .count();
+        assert_eq!(count, 2);
+    }
 }
 
 #[track_caller]

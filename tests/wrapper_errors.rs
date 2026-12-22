@@ -10,6 +10,7 @@ fn wrapper(workspace: &Path) -> Command {
         .env_clear()
         .env("NEXTEST_WORKSPACE_ROOT", workspace)
         .env("NEXTEST_EXECUTION_MODE", "process-per-test")
+        .env("NEXTEST_RUN_ID", "test-run")
         .env("NEXTEST_PROFILE", "default")
         .env("NEXTEST_BINARY_ID", "example")
         .env("NEXTEST_TEST_NAME", "example_test")
@@ -103,16 +104,18 @@ fn cache_update_error_after_a_passing_test() {
 
 #[test]
 fn report_write_error_on_cache_hits_and_forced_runs() {
-    let project = tempfile::tempdir().unwrap();
-    let (mut cmd, _) = cached_test(project.path());
-    let report = project.path().join("missing/report.json");
-    cmd.env("NEXTEST_RUN_WRAPPER_REPORT", &report);
+    for var in ["NEXTEST_RUN_WRAPPER_REPORT", "PREVTEST_REPORT_FILE"] {
+        let project = tempfile::tempdir().unwrap();
+        let (mut cmd, _) = cached_test(project.path());
+        let report = project.path().join("missing/report.json");
+        cmd.env(var, &report);
 
-    let hit = cmd.output().unwrap();
-    assert_wrapper_error(&hit, report.to_str().unwrap());
+        let hit = cmd.output().unwrap();
+        assert_wrapper_error(&hit, report.to_str().unwrap());
 
-    let forced = cmd.env("PREVTEST_FORCE", "1").output().unwrap();
-    assert_wrapper_error(&forced, report.to_str().unwrap());
+        let forced = cmd.env("PREVTEST_FORCE", "1").output().unwrap();
+        assert_wrapper_error(&forced, report.to_str().unwrap());
+    }
 }
 
 #[cfg(not(feature = "timings"))]
