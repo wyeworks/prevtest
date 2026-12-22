@@ -1,8 +1,8 @@
-//! Test execution, output capture, and replay.
+//! Handles test execution and output replay.
 
+use crate::{declared_inputs::ResolvedInputs, invocation::Invocation, sandbox::Sandbox};
 use anyhow::{Context, Result};
 use std::{
-    ffi::{OsStr, OsString},
     io::{self, Read, Write},
     os::unix::process::ExitStatusExt,
     process::{Command, ExitStatus, Stdio},
@@ -27,17 +27,25 @@ impl Execution {
     }
 }
 
+pub fn run(invocation: &Invocation, inputs: &ResolvedInputs, sandbox: bool) -> Result<Execution> {
+    if sandbox {
+        let mut sandbox = Sandbox::prepare(invocation, inputs)?;
+        return execute(sandbox.command().args(&invocation.args));
+    }
+
+    execute(Command::new(&invocation.executable).args(&invocation.args))
+}
+
 #[cfg_attr(
     feature = "timings",
     tracing::instrument(name = "test.execute", skip_all)
 )]
-pub fn run(executable: &OsStr, args: &[OsString]) -> Result<Execution> {
-    let mut child = Command::new(executable)
-        .args(args)
+fn execute(command: &mut Command) -> Result<Execution> {
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("starting {}", executable.to_string_lossy()))?;
+        .with_context(|| format!("starting {}", command.get_program().to_string_lossy()))?;
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
     thread::scope(|scope| {

@@ -6,3 +6,27 @@ env = ["EXPECTED_GREETING"]
 [[profile.default.overrides]]
 filter = 'test(=tests::reads_number)'
 files = ["number.txt", { bin = "example-tests" }]
+
+[[profile.default.overrides]]
+filter = 'binary_id(#*::sandbox)'
+sandbox = true
+
+[[profile.default.overrides]]
+filter = 'test(=individual_files)'
+files = ["fixtures/data/a.json", "fixtures/data/c.json"]
+
+[[profile.default.overrides]]
+filter = 'test(=whole_directory)'
+files = ["fixtures/data", "fixtures/data/a.json"]
+
+[[profile.default.overrides]]
+filter = 'test(=shared_input)'
+files = ["shared/data.txt"]
+
+[[profile.default.overrides]]
+filter = 'test(=linked_input)'
+files = ["link.json"]
+
+[[profile.default.overrides]]
+filter = 'test(=declared_package)'
+files = ["nested"]

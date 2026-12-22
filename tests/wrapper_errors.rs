@@ -56,6 +56,23 @@ fn unavailable_storage_stops_execution_even_with_force() {
 }
 
 #[test]
+fn failed_sandbox_setup_does_not_run_the_test() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("prevtest.toml"),
+        "[profile.default]\nsandbox = true",
+    )
+    .unwrap();
+
+    let output = wrapper(project.path())
+        .env("TMPDIR", project.path().join("missing"))
+        .output()
+        .unwrap();
+    assert_wrapper_error(&output, "creating sandbox temp directory");
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
 fn failed_lookup_does_not_run_the_test() {
     let project = tempfile::tempdir().unwrap();
     let (mut cmd, cache) = cached_test(project.path());

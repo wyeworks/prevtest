@@ -1,4 +1,4 @@
-//! Selects the test's declared inputs from workspace-root prevtest.toml.
+//! Resolves per-test settings from prevtest.toml at the workspace root.
 
 use crate::{
     declared_inputs::{DeclaredFile, DeclaredInputs},
@@ -24,6 +24,7 @@ struct Config {
 struct Profile {
     files: Option<BTreeSet<DeclaredFile>>,
     env: Option<BTreeSet<String>>,
+    sandbox: Option<bool>,
     #[serde(default)]
     overrides: Vec<Override>,
 }
@@ -34,15 +35,21 @@ struct Override {
     filter: String,
     files: Option<BTreeSet<DeclaredFile>>,
     env: Option<BTreeSet<String>>,
+    sandbox: Option<bool>,
 }
 
-/// Loads the declarations that apply to this invocation.
-pub fn resolve(invocation: &Invocation) -> Result<DeclaredInputs> {
+#[derive(Debug, Default)]
+pub struct ResolvedTestSettings {
+    pub inputs: DeclaredInputs,
+    pub sandbox: bool,
+}
+
+pub fn resolve(invocation: &Invocation) -> Result<ResolvedTestSettings> {
     let path = invocation.workspace.join("prevtest.toml");
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(DeclaredInputs::default());
+            return Ok(ResolvedTestSettings::default());
         }
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
@@ -55,7 +62,7 @@ pub fn resolve(invocation: &Invocation) -> Result<DeclaredInputs> {
     feature = "timings",
     tracing::instrument(name = "config.resolve", skip_all)
 )]
-fn select(text: &str, profile: &ProfileName, test: &TestId) -> Result<DeclaredInputs> {
+fn select(text: &str, profile: &ProfileName, test: &TestId) -> Result<ResolvedTestSettings> {
     let config: Config = toml::from_str(text)?;
     let mut matching = BTreeMap::<_, Vec<_>>::new();
 
@@ -78,12 +85,20 @@ fn select(text: &str, profile: &ProfileName, test: &TestId) -> Result<DeclaredIn
         .find_map(|rule| rule.files.as_ref())
         .or_else(|| profiles.clone().find_map(|profile| profile.files.as_ref()));
     let env = overrides
+        .clone()
         .find_map(|rule| rule.env.as_ref())
-        .or_else(|| profiles.find_map(|profile| profile.env.as_ref()));
+        .or_else(|| profiles.clone().find_map(|profile| profile.env.as_ref()));
+    let sandbox = overrides
+        .find_map(|rule| rule.sandbox)
+        .or_else(|| profiles.find_map(|profile| profile.sandbox))
+        .unwrap_or(false);
 
-    Ok(DeclaredInputs {
-        files: files.cloned().unwrap_or_default(),
-        env: env.cloned().unwrap_or_default(),
+    Ok(ResolvedTestSettings {
+        inputs: DeclaredInputs {
+            files: files.cloned().unwrap_or_default(),
+            env: env.cloned().unwrap_or_default(),
+        },
+        sandbox,
     })
 }
 
@@ -141,6 +156,7 @@ mod tests {
         let files = |test| {
             select(text, &ProfileName::new("ci".into()), &test_id(test))
                 .unwrap()
+                .inputs
                 .files
         };
         assert!(files("parser::fast").is_empty());
@@ -149,10 +165,11 @@ mod tests {
     }
 
     #[test]
-    fn files_and_env_follow_override_precedence_independently() {
+    fn settings_follow_override_precedence_independently() {
         let text = r#"
             [profile.default]
             env = ["LANG"]
+            sandbox = true
 
             [[profile.default.overrides]]
             filter = 'all()'
@@ -161,6 +178,7 @@ mod tests {
             [[profile.ci.overrides]]
             filter = 'test(=test_a)'
             env = []
+            sandbox = false
 
             [[profile.ci.overrides]]
             filter = 'all()'
@@ -171,18 +189,21 @@ mod tests {
         let default = ProfileName::new("default".into());
 
         let ci_test_a = select(text, &ci, &test_id("test_a")).unwrap();
-        assert!(ci_test_a.env.is_empty());
+        assert!(!ci_test_a.sandbox);
+        assert!(ci_test_a.inputs.env.is_empty());
         assert!(
             ci_test_a
+                .inputs
                 .files
                 .contains(&DeclaredFile::Path("defaults.json".into()))
         );
 
         let ci_test_b = select(text, &ci, &test_id("test_b")).unwrap();
-        assert_eq!(ci_test_b.env, BTreeSet::from(["APP_MODE".into()]));
+        assert!(ci_test_b.sandbox);
+        assert_eq!(ci_test_b.inputs.env, BTreeSet::from(["APP_MODE".into()]));
 
         let default_test_b = select(text, &default, &test_id("test_b")).unwrap();
-        assert_eq!(default_test_b.env, BTreeSet::from(["LANG".into()]));
+        assert_eq!(default_test_b.inputs.env, BTreeSet::from(["LANG".into()]));
     }
 
     #[test]

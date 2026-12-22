@@ -6,6 +6,7 @@ mod identity;
 mod invocation;
 mod reporting;
 mod runner;
+mod sandbox;
 mod storage;
 #[cfg(feature = "timings")]
 mod timings;

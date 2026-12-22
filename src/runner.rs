@@ -1,4 +1,4 @@
-//! Coordinates the test caching workflow.
+//! Coordinates test execution and caching.
 
 use crate::{
     config, execution, identity,
@@ -11,11 +11,12 @@ use anyhow::{Context, Result};
 #[cfg_attr(feature = "timings", tracing::instrument(name = "wrapper.run"))]
 pub fn run() -> Result<i32> {
     let invocation = Invocation::parse()?;
-    let declarations = config::resolve(&invocation)?;
-    let inputs = declarations
+    let settings = config::resolve(&invocation)?;
+    let inputs = settings
+        .inputs
         .resolve(&invocation.workspace)
         .with_context(|| format!("declared inputs for {}", invocation.test))?;
-    let key = identity::cache_key(&invocation, &inputs)?;
+    let key = identity::cache_key(&invocation, &inputs, settings.sandbox)?;
 
     let cache = Cache::open(&invocation.cache_dir)
         .with_context(|| format!("opening cache in {}", invocation.cache_dir.display()))?;
@@ -31,7 +32,7 @@ pub fn run() -> Result<i32> {
         return Ok(0);
     }
 
-    let executed = execution::run(&invocation.executable, &invocation.args)?;
+    let executed = execution::run(&invocation, &inputs, settings.sandbox)?;
 
     if executed.status.success() {
         cache

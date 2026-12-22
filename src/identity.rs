@@ -18,7 +18,11 @@ use std::{ffi::OsString, os::unix::ffi::OsStrExt, path::Path};
     feature = "timings",
     tracing::instrument(name = "identity.cache_key", skip_all)
 )]
-pub fn cache_key(invocation: &Invocation, inputs: &ResolvedInputs) -> Result<CacheKey> {
+pub fn cache_key(
+    invocation: &Invocation,
+    inputs: &ResolvedInputs,
+    sandbox: bool,
+) -> Result<CacheKey> {
     let binary_path = invocation.working_dir.join(&invocation.executable);
     let state = State::open(&invocation.state_dir)
         .with_context(|| format!("opening local state in {}", invocation.state_dir.display()))?;
@@ -35,6 +39,7 @@ pub fn cache_key(invocation: &Invocation, inputs: &ResolvedInputs) -> Result<Cac
         test: &invocation.test,
         binary_hash: &binary_hash,
         declared_inputs_hash: declared_inputs_hash.as_ref(),
+        sandbox,
         working_dir: &invocation.working_dir,
         workspace: &invocation.workspace,
         args: &invocation.args,
@@ -51,6 +56,7 @@ struct CacheKeyParts<'a> {
     test: &'a TestId,
     binary_hash: &'a Digest,
     declared_inputs_hash: Option<&'a Digest>,
+    sandbox: bool,
     working_dir: &'a Path,
     workspace: &'a Path,
     args: &'a [OsString],
@@ -64,6 +70,10 @@ impl CacheKey {
     fn compute(parts: CacheKeyParts<'_>) -> Self {
         let mut hasher = Hasher::new();
         hasher.update_field(&CACHE_KEY_VERSION.to_le_bytes());
+
+        if parts.sandbox {
+            hasher.update_field(b"sandbox");
+        }
 
         if let Some(inputs) = parts.declared_inputs_hash {
             hasher
@@ -102,6 +112,7 @@ mod tests {
             test,
             binary_hash,
             declared_inputs_hash: None,
+            sandbox: false,
             working_dir: Path::new("/workspace"),
             workspace: Path::new("/workspace"),
             args: &[],
@@ -117,6 +128,13 @@ mod tests {
         let binary_hash = hash(b"before");
         let original = CacheKey::compute(key_parts(&test, &binary_hash));
 
+        assert_ne!(
+            original,
+            CacheKey::compute(CacheKeyParts {
+                sandbox: true,
+                ..key_parts(&test, &binary_hash)
+            })
+        );
         assert_ne!(
             original,
             CacheKey::compute(key_parts(&test, &hash(b"after")))

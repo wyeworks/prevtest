@@ -28,7 +28,7 @@ mod tests {
         fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open("executions")
+            .open(std::env::var_os("EXECUTION_LOG").unwrap())
             .unwrap()
             .write_all(format!("{name}\n").as_bytes())
             .unwrap();

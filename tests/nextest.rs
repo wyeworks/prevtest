@@ -2,109 +2,271 @@ use serde_json::Value;
 use std::{
     fs,
     io::{BufRead, BufReader},
-    path::Path,
-    process::Command,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus, Output},
 };
 
-fn fixture() -> (tempfile::TempDir, Command) {
-    let project = tempfile::tempdir().unwrap();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/project");
-    fs::create_dir(project.path().join("src")).unwrap();
-    fs::create_dir(project.path().join("tests")).unwrap();
-    for file in [
-        "Cargo.toml",
-        "Cargo.lock",
-        "prevtest.toml",
-        "src/main.rs",
-        "tests/inputs.rs",
-        "greeting.txt",
-        "number.txt",
-    ] {
-        fs::copy(fixture.join(file), project.path().join(file)).unwrap();
+struct Fixture {
+    temp: tempfile::TempDir,
+    project: PathBuf,
+    executions: PathBuf,
+    cmd: Command,
+}
+
+impl Fixture {
+    fn prepare(test_target: &str) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("workspace");
+        let executions = temp.path().join("executions");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/project");
+
+        for file in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "prevtest.toml",
+            "src/main.rs",
+            "tests/inputs.rs",
+            "tests/sandbox.rs",
+            "nested/Cargo.toml",
+            "nested/tests/sandbox.rs",
+            "greeting.txt",
+            "number.txt",
+        ] {
+            let destination = project.join(file);
+            fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            fs::copy(source.join(file), destination).unwrap();
+        }
+
+        let config = project.join("nextest.toml");
+        fs::write(
+            &config,
+            format!(
+                include_str!("fixtures/nextest.toml.in"),
+                prevtest = env!("CARGO_BIN_EXE_prevtest")
+            ),
+        )
+        .unwrap();
+
+        let mut cmd = Command::new(env!("CARGO"));
+        cmd.current_dir(&project)
+            .args([
+                "nextest",
+                "run",
+                "--offline",
+                "--locked",
+                "--workspace",
+                "--test",
+                test_target,
+                "--profile",
+                "default",
+                "--config-file",
+            ])
+            .arg(&config)
+            .args(["--no-fail-fast", "--success-output", "immediate"])
+            .env("CARGO_TARGET_DIR", project.join("target"))
+            .env("EXECUTION_LOG", &executions)
+            .env_remove("EXPECTED_GREETING")
+            .env_remove("NEXTEST_RUN_WRAPPER_REPORT")
+            .env_remove("PREVTEST_REPORT_FILE")
+            .env_remove("PREVTEST_TIMINGS_FILE")
+            .env_remove("PREVTEST_CACHE_DIR")
+            .env_remove("PREVTEST_STATE_DIR")
+            .env_remove("PREVTEST_FORCE");
+
+        Self {
+            temp,
+            project,
+            executions,
+            cmd,
+        }
     }
-    let config = project.path().join("nextest.toml");
 
-    fs::write(
-        &config,
-        format!(
-            include_str!("fixtures/nextest.toml.in"),
-            prevtest = env!("CARGO_BIN_EXE_prevtest")
-        ),
-    )
-    .unwrap();
+    #[track_caller]
+    fn run(&mut self) -> Run<'_> {
+        Run {
+            output: self.cmd.output().unwrap(),
+            executions: &self.executions,
+        }
+    }
+}
 
-    let mut cmd = Command::new(env!("CARGO"));
-    cmd.current_dir(project.path())
-        .args([
-            "nextest",
-            "run",
-            "--offline",
-            "--locked",
-            "--profile",
-            "default",
-            "--config-file",
-        ])
-        .arg(&config)
-        .args(["--no-fail-fast", "--success-output", "immediate"])
-        .env("CARGO_TARGET_DIR", project.path().join("target"))
-        .env_remove("EXPECTED_GREETING")
-        .env_remove("NEXTEST_RUN_WRAPPER_REPORT")
-        .env_remove("PREVTEST_REPORT_FILE")
-        .env_remove("PREVTEST_TIMINGS_FILE")
-        .env_remove("PREVTEST_CACHE_DIR")
-        .env_remove("PREVTEST_STATE_DIR")
-        .env_remove("PREVTEST_FORCE");
+struct Run<'a> {
+    output: Output,
+    executions: &'a Path,
+}
 
-    (project, cmd)
+impl<'a> Run<'a> {
+    fn assert(self) -> Assertions<'a> {
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&self.output.stdout),
+            String::from_utf8_lossy(&self.output.stderr)
+        );
+
+        Assertions {
+            status: self.output.status,
+            log,
+            executions: self.executions,
+        }
+    }
+}
+
+struct Assertions<'a> {
+    status: ExitStatus,
+    log: String,
+    executions: &'a Path,
+}
+
+impl Assertions<'_> {
+    #[track_caller]
+    fn success(self) -> Self {
+        assert!(self.status.success(), "{}", self.log);
+        self
+    }
+
+    #[track_caller]
+    fn failure(self) -> Self {
+        assert!(!self.status.success(), "{}", self.log);
+        self
+    }
+
+    #[track_caller]
+    fn greeting(self, expected: usize) -> Self {
+        self.count("reads_greeting", expected);
+        self
+    }
+
+    #[track_caller]
+    fn number(self, expected: usize) -> Self {
+        assert!(self.log.contains("number: 42"), "{}", self.log);
+        assert!(self.log.contains("checking number"), "{}", self.log);
+        self.count("reads_number", expected);
+
+        self
+    }
+
+    #[track_caller]
+    fn count(&self, name: &str, expected: usize) {
+        let executions = fs::read_to_string(self.executions).unwrap();
+        let actual = executions.lines().filter(|line| *line == name).count();
+        assert_eq!(actual, expected, "executions of {name}: {}", self.log);
+    }
 }
 
 #[test]
 fn cache_lifecycle() {
-    let (project, mut cmd) = fixture();
-    let executions = project.path().join("executions");
-    let greeting = project.path().join("greeting.txt");
+    let mut fixture = Fixture::prepare("inputs");
+    let greeting = fixture.project.join("greeting.txt");
 
     // Cold cache, then both results reused.
-    check_run(&mut cmd, &executions, true, 1, 1);
-    check_run(&mut cmd, &executions, true, 1, 1);
+    fixture.run().assert().success().greeting(1).number(1);
+    fixture.run().assert().success().greeting(1).number(1);
 
     // Editing a declared input reruns only its consumer.
     fs::write(&greeting, "goodbye\n").unwrap();
-    check_run(&mut cmd, &executions, false, 2, 1);
+    fixture.run().assert().failure().greeting(2).number(1);
 
     // Force bypasses both the miss and the hit.
-    cmd.env("PREVTEST_FORCE", "1");
-    check_run(&mut cmd, &executions, false, 3, 2);
-    cmd.env_remove("PREVTEST_FORCE");
+    fixture.cmd.env("PREVTEST_FORCE", "1");
+    fixture.run().assert().failure().greeting(3).number(2);
+    fixture.cmd.env_remove("PREVTEST_FORCE");
 
     // A missing input fails the wrapper before it launches the test.
     fs::remove_file(&greeting).unwrap();
-    let log = check_run(&mut cmd, &executions, false, 3, 2);
+    let log = fixture.run().assert().failure().greeting(3).number(2).log;
     assert!(log.contains("reading declared input greeting.txt"), "{log}");
     fs::write(&greeting, "hello\n").unwrap();
-    check_run(&mut cmd, &executions, true, 3, 2);
+    fixture.run().assert().success().greeting(3).number(2);
 
     // Changing only the helper executable invalidates its consumer.
-    let helper = project.path().join("src/main.rs");
+    let helper = fixture.project.join("src/main.rs");
     let code = fs::read_to_string(&helper).unwrap();
     fs::write(&helper, code.replace("print!", "println!")).unwrap();
-    check_run(&mut cmd, &executions, true, 3, 3);
+    fixture.run().assert().success().greeting(3).number(3);
 
     // Unset, empty and distinct values have separate keys for reads_greeting.
-    cmd.env("EXPECTED_GREETING", "");
-    check_run(&mut cmd, &executions, false, 4, 3);
-    cmd.env("EXPECTED_GREETING", "hello");
-    check_run(&mut cmd, &executions, true, 5, 3);
-    cmd.env("EXPECTED_GREETING", "goodbye");
-    check_run(&mut cmd, &executions, false, 6, 3);
-    cmd.env_remove("EXPECTED_GREETING");
-    check_run(&mut cmd, &executions, true, 6, 3);
+    fixture.cmd.env("EXPECTED_GREETING", "");
+    fixture.run().assert().failure().greeting(4).number(3);
+    fixture.cmd.env("EXPECTED_GREETING", "hello");
+    fixture.run().assert().success().greeting(5).number(3);
+    fixture.cmd.env("EXPECTED_GREETING", "goodbye");
+    fixture.run().assert().failure().greeting(6).number(3);
+    fixture.cmd.env_remove("EXPECTED_GREETING");
+    fixture.run().assert().success().greeting(6).number(3);
 
     // A changed assertion rebuilds the binary and invalidates both cached results.
-    let source = project.path().join("tests/inputs.rs");
+    let source = fixture.project.join("tests/inputs.rs");
     let code = fs::read_to_string(&source).unwrap();
     fs::write(&source, code.replace("\"hello\"", "\"goodbye\"")).unwrap();
-    check_run(&mut cmd, &executions, false, 7, 4);
+    fixture.run().assert().failure().greeting(7).number(4);
+}
+
+#[test]
+fn sandbox_filesystem() {
+    let mut fixture = Fixture::prepare("sandbox");
+    let data = fixture.project.join("fixtures/data");
+    fs::create_dir_all(data.join("empty")).unwrap();
+
+    for name in ["a.json", "b.json", "c.json"] {
+        fs::write(data.join(name), name).unwrap();
+    }
+
+    fs::create_dir(fixture.project.join("shared")).unwrap();
+    fs::write(fixture.project.join("shared/data.txt"), "shared").unwrap();
+    fs::write(fixture.project.join("shared/other.txt"), "other").unwrap();
+    std::os::unix::fs::symlink("fixtures/data/a.json", fixture.project.join("link.json")).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_prevtest"), fixture.project.join("tool")).unwrap();
+
+    fixture.run().assert().success();
+    let first = fs::read_to_string(&fixture.executions).unwrap();
+    assert!(!Path::new(&first).exists());
+    assert_eq!(fs::read_to_string(data.join("a.json")).unwrap(), "a.json");
+    assert!(!fixture.project.join("new-file").exists());
+    assert!(!fixture.project.join("nested/new-file").exists());
+
+    // The helper must also be blocked when Cargo builds it outside the workspace.
+    fixture
+        .cmd
+        .env("CARGO_TARGET_DIR", fixture.temp.path().join("target"))
+        .env("TMPDIR", &fixture.project)
+        .env("PREVTEST_FORCE", "1");
+    fixture.run().assert().success();
+    let second = fs::read_to_string(&fixture.executions).unwrap();
+    assert_ne!(first, second);
+    assert!(!Path::new(&second).exists());
+}
+
+#[test]
+fn sandbox_cache_lifecycle() {
+    let mut fixture = Fixture::prepare("inputs");
+    let config = fixture.project.join("prevtest.toml");
+    let direct = fs::read_to_string(&config).unwrap();
+    let sandbox = format!("[profile.default]\nsandbox = true\n{direct}");
+
+    fixture.run().assert().success().greeting(1).number(1);
+    fs::write(&config, &sandbox).unwrap();
+    fixture.run().assert().success().greeting(2).number(2);
+    fixture.run().assert().success().greeting(2).number(2);
+
+    // A forced failure invalidates only the sandboxed results.
+    fixture
+        .cmd
+        .env("PREVTEST_FORCE", "1")
+        .env("EXECUTION_LOG", &fixture.project);
+    fixture.run().assert().failure();
+    fixture
+        .cmd
+        .env_remove("PREVTEST_FORCE")
+        .env("EXECUTION_LOG", &fixture.executions);
+
+    fs::write(&config, direct).unwrap();
+    fixture.run().assert().success().greeting(2).number(2);
+    fs::write(&config, sandbox).unwrap();
+    fixture.run().assert().success().greeting(3).number(3);
+
+    fs::remove_file(fixture.project.join("greeting.txt")).unwrap();
+    let log = fixture.run().assert().failure().greeting(3).number(3).log;
+    assert!(log.contains("reading declared input greeting.txt"), "{log}");
 }
 
 fn read_entries(report: &mut impl BufRead) -> Vec<Value> {
@@ -116,15 +278,14 @@ fn read_entries(report: &mut impl BufRead) -> Vec<Value> {
 
 #[test]
 fn cache_report_tracks_attempts_across_runs() {
-    let (project, mut cmd) = fixture();
-    let executions = project.path().join("executions");
-    let report_path = project.path().join("report.jsonl");
+    let mut fixture = Fixture::prepare("inputs");
+    let report_path = fixture.project.join("report.jsonl");
 
     // Populate the cache before enabling reporting.
-    check_run(&mut cmd, &executions, true, 1, 1);
+    fixture.run().assert().success().greeting(1).number(1);
 
-    cmd.env("PREVTEST_REPORT_FILE", "report.jsonl");
-    check_run(&mut cmd, &executions, true, 1, 1);
+    fixture.cmd.env("PREVTEST_REPORT_FILE", "report.jsonl");
+    fixture.run().assert().success().greeting(1).number(1);
     let mut report = BufReader::new(fs::File::open(report_path).unwrap());
     let hits = read_entries(&mut report);
     assert_eq!(hits.len(), 2);
@@ -140,9 +301,11 @@ fn cache_report_tracks_attempts_across_runs() {
     }
 
     // Only reads_greeting fails and gets a retry.
-    cmd.env("EXPECTED_GREETING", "goodbye")
+    fixture
+        .cmd
+        .env("EXPECTED_GREETING", "goodbye")
         .args(["--retries", "1"]);
-    check_run(&mut cmd, &executions, false, 3, 1);
+    fixture.run().assert().failure().greeting(3).number(1);
     let rows = read_entries(&mut report);
     assert_eq!(rows.len(), 3);
 
@@ -160,9 +323,11 @@ fn cache_report_tracks_attempts_across_runs() {
     assert_eq!(greeting[1]["label"], "rerun: forced");
     assert_eq!(greeting[1]["attempt"], 2);
 
-    cmd.env_remove("EXPECTED_GREETING")
+    fixture
+        .cmd
+        .env_remove("EXPECTED_GREETING")
         .args(["--stress-count", "2"]);
-    check_run(&mut cmd, &executions, true, 5, 3);
+    fixture.run().assert().success().greeting(5).number(3);
     let rows = read_entries(&mut report);
     assert_eq!(rows.len(), 4);
 
@@ -173,32 +338,4 @@ fn cache_report_tracks_attempts_across_runs() {
             .count();
         assert_eq!(count, 2);
     }
-}
-
-#[track_caller]
-fn check_run(
-    cmd: &mut Command,
-    execution_log: &Path,
-    success: bool,
-    greeting_runs: usize,
-    number_runs: usize,
-) -> String {
-    let output = cmd.output().unwrap();
-    let log = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.status.success(), success, "{log}");
-    assert!(log.contains("number: 42"), "{log}");
-    assert!(log.contains("checking number"), "{log}");
-    let executions = fs::read_to_string(execution_log).unwrap();
-    for (name, expected) in [
-        ("reads_greeting", greeting_runs),
-        ("reads_number", number_runs),
-    ] {
-        let actual = executions.lines().filter(|line| *line == name).count();
-        assert_eq!(actual, expected, "executions of {name}: {log}");
-    }
-    log
 }
